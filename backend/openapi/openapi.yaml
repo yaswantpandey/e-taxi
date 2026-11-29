@@ -1,0 +1,447 @@
+openapi: 3.0.3
+info:
+  title: E-Taxi API
+  version: 1.0.0
+  description: |
+    EV-only ride-sharing API. Fixed market-rate fares, **no surge pricing ever**.
+
+    **Role namespaces** — each role has its own login route and API prefix. Access tokens carry a
+    per-role audience (`etaxi:passenger|captain|admin`), so a token for one role is rejected by the others.
+    - Passenger: `/api/passenger/*`
+    - Captain: `/api/captain/*`
+    - Admin: `/api/admin/*` (Google login **plus mandatory TOTP**; no public signup)
+
+    **Conventions**
+    - Success: `{ "success": true, "data": ... }` · Error: `{ "success": false, "error": { "code", "message", "details?" } }`
+    - Money is integer **paise** (₹1 = 100). IDs exposed to clients are UUIDs.
+    - Web clients keep the refresh token in an httpOnly cookie scoped to `/api/<role>/auth` and must send
+      `X-CSRF-Token` (double-submit) on refresh/logout. Mobile clients send `client: "MOBILE"` and receive
+      the refresh token in the body (store it in secure storage).
+    - Money-moving POSTs require an `Idempotency-Key` header (16–64 chars `[A-Za-z0-9_-]`).
+
+    **Socket.io** (same origin, path `/socket.io`). Handshake: `auth: { token: <access token>, role: "passenger"|"captain" }`.
+    - Client → server: `ride:subscribe {rideId}`, `ride:unsubscribe {rideId}`, `captain:location {lat,lng,ts,speedKmh?,heading?,accuracyM?}` (captain only).
+      Every event is acked with `{ ok: true }` or `{ ok: false, error }`.
+    - Server → client: `offer:new`, `offer:expired`, `offer:withdrawn` (captain), `ride:update`, `ride:searching`,
+      `ride:location` (ride room members), `payment:update`, `payment:required`, `payment:refund`, `dispute:update`.
+servers:
+  - url: http://localhost:4000
+tags:
+  - { name: Auth }
+  - { name: Passenger }
+  - { name: Captain }
+  - { name: Admin }
+  - { name: Public }
+
+components:
+  securitySchemes:
+    passengerBearer: { type: http, scheme: bearer, bearerFormat: JWT, description: 'Access token with aud=etaxi:passenger' }
+    captainBearer: { type: http, scheme: bearer, bearerFormat: JWT, description: 'Access token with aud=etaxi:captain' }
+    adminBearer: { type: http, scheme: bearer, bearerFormat: JWT, description: 'Access token with aud=etaxi:admin (issued only after TOTP)' }
+  parameters:
+    Role: { name: role, in: path, required: true, schema: { type: string, enum: [passenger, captain, admin] } }
+    PublicRole: { name: role, in: path, required: true, schema: { type: string, enum: [passenger, captain] } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    OfferId: { name: id, in: path, required: true, schema: { type: integer } }
+    IdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$' } }
+    Page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+    Before: { name: before, in: query, description: 'Cursor (id of last item from previous page)', schema: { type: string } }
+  responses:
+    Ok: { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+    Created: { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+    BadRequest: { description: Validation failed, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Unauthorized: { description: Missing/invalid token or wrong role, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Forbidden: { description: Not allowed (blocked, unapproved, CSRF, …), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    NotFound: { description: Not found (also returned for objects you do not own), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Conflict: { description: State conflict (illegal transition, duplicate, expired offer/quote, …), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    TooMany: { description: Rate limited, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  schemas:
+    Ok:
+      type: object
+      properties: { success: { type: boolean, example: true }, data: { type: object } }
+    Error:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        error:
+          type: object
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string }
+            details: {}
+            requestId: { type: string }
+    Point:
+      type: object
+      required: [lat, lng]
+      additionalProperties: false
+      properties:
+        lat: { type: number, minimum: -90, maximum: 90 }
+        lng: { type: number, minimum: -180, maximum: 180 }
+        address: { type: string, maxLength: 300 }
+    GoogleLogin:
+      type: object
+      required: [idToken]
+      properties:
+        idToken: { type: string, description: Google ID token (verified server-side) }
+        client: { type: string, enum: [WEB, MOBILE], default: WEB }
+    Session:
+      type: object
+      properties:
+        user: { type: object, properties: { id: { type: string, format: uuid }, email: { type: string }, name: { type: string }, role: { type: string } } }
+        accessToken: { type: string }
+        expiresIn: { type: integer, example: 600 }
+        refreshToken: { type: string, description: MOBILE only }
+        isNewUser: { type: boolean }
+    FareBreakdown:
+      type: object
+      description: 'fare = max(minimum, base + perKm × km + perMin × min), rounded to the rupee. No surge input exists.'
+      properties:
+        totalPaise: { type: integer }
+        fareConfigId: { type: integer }
+        distanceM: { type: integer }
+        durationS: { type: integer }
+        rates: { type: object, properties: { baseFarePaise: { type: integer }, perKmPaise: { type: integer }, perMinPaise: { type: integer }, minFarePaise: { type: integer } } }
+        breakdown: { type: object, properties: { basePaise: { type: integer }, distancePaise: { type: integer }, timePaise: { type: integer }, subtotalPaise: { type: integer }, minimumApplied: { type: boolean }, roundingPaise: { type: integer } } }
+    RideStatus: { type: string, enum: [SEARCHING, ACCEPTED, ARRIVED, STARTED, COMPLETED, CANCELLED, NO_CAPTAIN] }
+    FareConfigInput:
+      type: object
+      additionalProperties: false
+      required: [baseFarePaise, perKmPaise, perMinPaise, minFarePaise, cancellationFeePaise, freeCancelWindowSec]
+      properties:
+        baseFarePaise: { type: integer, minimum: 0, maximum: 100000 }
+        perKmPaise: { type: integer, minimum: 100, maximum: 10000 }
+        perMinPaise: { type: integer, minimum: 0, maximum: 1000 }
+        minFarePaise: { type: integer, minimum: 1000, maximum: 100000 }
+        cancellationFeePaise: { type: integer, minimum: 0, maximum: 20000 }
+        freeCancelWindowSec: { type: integer, minimum: 0, maximum: 900 }
+
+paths:
+  /api/health:
+    get: { tags: [Public], summary: Liveness, responses: { '200': { $ref: '#/components/responses/Ok' } } }
+
+  # ---------------- Auth (per role) ----------------
+  /api/{role}/auth/google:
+    post:
+      tags: [Auth]
+      summary: Sign in with Google on this role's route
+      description: |
+        Passenger/captain: first login creates the account in that role. If the Google account already belongs
+        to another role → **409 ROLE_CONFLICT** (never silently converted). Admin: returns an MFA challenge only
+        (`{ mfaRequired, stage: ENROLL|VERIFY, mfaToken }`); unknown or non-admin accounts → 403.
+      parameters: [{ $ref: '#/components/parameters/Role' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/GoogleLogin' } } } }
+      responses:
+        '200': { description: Session (or admin MFA challenge), content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/Ok' }, { properties: { data: { $ref: '#/components/schemas/Session' } } }] } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooMany' }
+  /api/{role}/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate refresh token (reuse of a rotated token revokes the whole session family)
+      parameters: [{ $ref: '#/components/parameters/Role' }, { name: X-CSRF-Token, in: header, description: Required for WEB, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { client: { type: string, enum: [WEB, MOBILE] }, refreshToken: { type: string, description: MOBILE only } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /api/{role}/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke the current refresh token
+      parameters: [{ $ref: '#/components/parameters/Role' }]
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /api/{role}/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user for this role
+      parameters: [{ $ref: '#/components/parameters/Role' }]
+      security: [{ passengerBearer: [] }, { captainBearer: [] }, { adminBearer: [] }]
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '401': { $ref: '#/components/responses/Unauthorized' } }
+  /api/admin/auth/totp/enroll:
+    post:
+      tags: [Auth]
+      summary: First admin login — create TOTP secret (stored AES-256-GCM encrypted)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [mfaToken], properties: { mfaToken: { type: string } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '400': { $ref: '#/components/responses/BadRequest' }, '401': { $ref: '#/components/responses/Unauthorized' } }
+  /api/admin/auth/totp/verify:
+    post:
+      tags: [Auth]
+      summary: Verify 6-digit TOTP (replay-protected) and issue the admin session
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [mfaToken, code], properties: { mfaToken: { type: string }, code: { type: string, pattern: '^\d{6}$' }, client: { type: string, enum: [WEB, MOBILE] } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '401': { $ref: '#/components/responses/Unauthorized' }, '429': { $ref: '#/components/responses/TooMany' } }
+
+  # ---------------- Passenger ----------------
+  /api/passenger/places/search:
+    get:
+      tags: [Passenger]
+      summary: Address search (proxied to Nominatim with caching + 1 req/s throttle)
+      security: [{ passengerBearer: [] }]
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 3, maxLength: 120 } }
+        - { name: lat, in: query, schema: { type: number } }
+        - { name: lng, in: query, schema: { type: number } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '400': { $ref: '#/components/responses/BadRequest' }, '503': { description: Map service unavailable } }
+  /api/passenger/places/reverse:
+    get:
+      tags: [Passenger]
+      summary: Reverse geocode a pin
+      security: [{ passengerBearer: [] }]
+      parameters: [{ name: lat, in: query, required: true, schema: { type: number } }, { name: lng, in: query, required: true, schema: { type: number } }]
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /api/passenger/fare/rates:
+    get: { tags: [Passenger], summary: 'Published fixed rates (surgePricing: false)', security: [{ passengerBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/passenger/fare/estimate:
+    post:
+      tags: [Passenger]
+      summary: Server-side fare estimate + signed 10-minute quote (OSRM distance/duration)
+      security: [{ passengerBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [pickup, drop], properties: { pickup: { $ref: '#/components/schemas/Point' }, drop: { $ref: '#/components/schemas/Point' } } } } } }
+      responses:
+        '200': { description: '{ fare: FareBreakdown, route: { distanceM, durationS, polyline }, quoteToken, expiresIn }' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '422': { description: Ride too short/long or no route }
+  /api/passenger/rides:
+    post:
+      tags: [Passenger]
+      summary: Book a ride from a signed quote (fare cannot be changed by the client)
+      security: [{ passengerBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [quoteToken, paymentMethod], properties: { quoteToken: { type: string }, paymentMethod: { type: string, enum: [CASH, UPI, WALLET] } } } } } }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '402': { description: Insufficient wallet balance or pending dues }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooMany' }
+  /api/passenger/rides/active:
+    get: { tags: [Passenger], summary: Current in-progress ride (or null), security: [{ passengerBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/passenger/rides/{id}:
+    get: { tags: [Passenger], summary: Ride detail (OTP visible to passenger while ACCEPTED/ARRIVED), security: [{ passengerBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' }, '404': { $ref: '#/components/responses/NotFound' } } }
+  /api/passenger/rides/{id}/cancel:
+    post:
+      tags: [Passenger]
+      summary: Cancel (free while searching or within the grace window; flat fee afterwards; not allowed once STARTED)
+      security: [{ passengerBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string, maxLength: 255 } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '404': { $ref: '#/components/responses/NotFound' }, '409': { $ref: '#/components/responses/Conflict' } }
+  /api/passenger/nearby-captains:
+    get:
+      tags: [Passenger]
+      summary: Nearby online e-taxis (coarse ~110 m positions, no identifiers)
+      security: [{ passengerBearer: [] }]
+      parameters: [{ name: lat, in: query, required: true, schema: { type: number } }, { name: lng, in: query, required: true, schema: { type: number } }]
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /api/passenger/wallet:
+    get: { tags: [Passenger], summary: Balance, dues and latest transactions, security: [{ passengerBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/passenger/wallet/transactions:
+    get: { tags: [Passenger], summary: Wallet ledger (cursor paging), security: [{ passengerBearer: [] }], parameters: [{ $ref: '#/components/parameters/Limit' }, { name: before, in: query, schema: { type: integer } }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/passenger/wallet/topups:
+    post:
+      tags: [Passenger]
+      summary: Create a Razorpay order for a wallet top-up (₹10–₹10,000; wallet cap applies)
+      security: [{ passengerBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [amountPaise], properties: { amountPaise: { type: integer, minimum: 1000, maximum: 1000000 } } } } } }
+      responses: { '201': { description: '{ paymentId, orderId, amountPaise, currency, keyId }' }, '422': { description: Wallet limit or idempotency mismatch } }
+  /api/passenger/wallet/dues/pay:
+    post: { tags: [Passenger], summary: Settle pending cancellation fees from the wallet, security: [{ passengerBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' }, '402': { description: Insufficient balance } } }
+  /api/passenger/payments/razorpay/verify:
+    post:
+      tags: [Passenger]
+      summary: Verify Checkout signature, re-fetch payment from Razorpay, then settle (idempotent)
+      security: [{ passengerBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [razorpay_order_id, razorpay_payment_id, razorpay_signature], properties: { razorpay_order_id: { type: string }, razorpay_payment_id: { type: string }, razorpay_signature: { type: string } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '400': { description: Bad signature }, '409': { description: Amount/order mismatch } }
+  /api/passenger/rides/{id}/pay:
+    post:
+      tags: [Passenger]
+      summary: Pay a completed ride (UPI → Razorpay order; WALLET → immediate debit)
+      security: [{ passengerBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [method], properties: { method: { type: string, enum: [UPI, WALLET] } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '402': { description: Insufficient wallet }, '409': { $ref: '#/components/responses/Conflict' } }
+  /api/{role}/history:
+    get:
+      tags: [Passenger, Captain]
+      summary: Own finished rides, newest first
+      security: [{ passengerBearer: [] }, { captainBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/PublicRole' }, { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Before' }]
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /api/{role}/rides/{id}/receipt:
+    get:
+      tags: [Passenger, Captain]
+      summary: Fare receipt (breakdown, payments, surgeApplied=false)
+      security: [{ passengerBearer: [] }, { captainBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/PublicRole' }, { $ref: '#/components/parameters/Id' }]
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '404': { $ref: '#/components/responses/NotFound' }, '409': { $ref: '#/components/responses/Conflict' } }
+  /api/{role}/rides/{id}/rating:
+    post:
+      tags: [Passenger, Captain]
+      summary: Rate the other party (1–5, once, within 7 days of completion)
+      security: [{ passengerBearer: [] }, { captainBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/PublicRole' }, { $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [stars], properties: { stars: { type: integer, minimum: 1, maximum: 5 }, comment: { type: string, maxLength: 500 } } } } } }
+      responses: { '201': { $ref: '#/components/responses/Created' }, '409': { $ref: '#/components/responses/Conflict' } }
+  /api/{role}/rides/{id}/disputes:
+    post:
+      tags: [Passenger, Captain]
+      summary: Report an issue on a finished ride (within 30 days; one open per ride)
+      security: [{ passengerBearer: [] }, { captainBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/PublicRole' }, { $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [category, description], properties: { category: { type: string, enum: [FARE, BEHAVIOUR, SAFETY, PAYMENT, OTHER] }, description: { type: string, minLength: 10, maxLength: 1000 } } } } } }
+      responses: { '201': { $ref: '#/components/responses/Created' }, '409': { $ref: '#/components/responses/Conflict' } }
+  /api/{role}/disputes:
+    get: { tags: [Passenger, Captain], summary: My reported issues, security: [{ passengerBearer: [] }, { captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/PublicRole' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+
+  # ---------------- Captain ----------------
+  /api/captain/onboarding:
+    get: { tags: [Captain], summary: Approval status, vehicle, documents (signed URLs) and checklist, security: [{ captainBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/captain/vehicle:
+    put:
+      tags: [Captain]
+      summary: Save electric vehicle details (locked after approval)
+      security: [{ captainBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [vehicleNumber, model], properties: { vehicleNumber: { type: string, example: MH12AB1234 }, model: { type: string }, evType: { type: string, enum: [BEV] }, batteryKwh: { type: number }, color: { type: string }, seats: { type: integer, minimum: 1, maximum: 8 } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '400': { $ref: '#/components/responses/BadRequest' }, '409': { $ref: '#/components/responses/Conflict' } }
+  /api/captain/documents/{type}:
+    post:
+      tags: [Captain]
+      summary: Upload a document (JPEG/PNG/PDF ≤ 5 MB; magic-byte checked; stored privately with a random name)
+      security: [{ captainBearer: [] }]
+      parameters: [{ name: type, in: path, required: true, schema: { type: string, enum: [driving-license, vehicle-rc, vehicle-photo] } }]
+      requestBody: { required: true, content: { multipart/form-data: { schema: { type: object, required: [file], properties: { file: { type: string, format: binary } } } } } }
+      responses: { '201': { $ref: '#/components/responses/Created' }, '413': { description: Too large }, '415': { description: Unsupported/spoofed type } }
+  /api/captain/availability:
+    post:
+      tags: [Captain]
+      summary: Go online (approved EV captains only; location required) / offline
+      security: [{ captainBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [online], properties: { online: { type: boolean }, lat: { type: number }, lng: { type: number } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '403': { $ref: '#/components/responses/Forbidden' }, '409': { description: Ride in progress } }
+  /api/captain/navigation/route:
+    get:
+      tags: [Captain]
+      summary: OSRM route for navigation
+      security: [{ captainBearer: [] }]
+      parameters:
+        - { name: fromLat, in: query, required: true, schema: { type: number } }
+        - { name: fromLng, in: query, required: true, schema: { type: number } }
+        - { name: toLat, in: query, required: true, schema: { type: number } }
+        - { name: toLng, in: query, required: true, schema: { type: number } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /api/captain/offers/current:
+    get: { tags: [Captain], summary: Open ride request (if any), security: [{ captainBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/captain/offers/{id}/accept:
+    post: { tags: [Captain], summary: Accept (atomic — exactly one captain wins), security: [{ captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/OfferId' }], responses: { '200': { $ref: '#/components/responses/Ok' }, '404': { $ref: '#/components/responses/NotFound' }, '409': { $ref: '#/components/responses/Conflict' } } }
+  /api/captain/offers/{id}/reject:
+    post: { tags: [Captain], summary: Reject (moves to next-nearest captain immediately), security: [{ captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/OfferId' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/captain/rides/active:
+    get: { tags: [Captain], summary: Current assigned ride, security: [{ captainBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/captain/rides/{id}:
+    get: { tags: [Captain], summary: Ride detail (passenger first name only, never the OTP), security: [{ captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/captain/rides/{id}/arrived:
+    post: { tags: [Captain], summary: Mark arrived (must be within 300 m of pickup), security: [{ captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' }, '409': { $ref: '#/components/responses/Conflict' } } }
+  /api/captain/rides/{id}/start:
+    post:
+      tags: [Captain]
+      summary: Start with the passenger's 4-digit OTP (5 attempts, then locked)
+      security: [{ captainBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [otp], properties: { otp: { type: string, pattern: '^\d{4}$' } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '400': { description: Wrong OTP (attemptsLeft) }, '423': { description: OTP locked } }
+  /api/captain/rides/{id}/complete:
+    post: { tags: [Captain], summary: Complete (final fare = quoted fare unless the route really changed), security: [{ captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/captain/rides/{id}/cancel:
+    post: { tags: [Captain], summary: Cancel before start (no fee to passenger), security: [{ captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/captain/rides/{id}/cash-collected:
+    post: { tags: [Captain], summary: Confirm cash received (assigned captain only, once), security: [{ captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' }, '409': { $ref: '#/components/responses/Conflict' } } }
+  /api/captain/earnings:
+    get: { tags: [Captain], summary: Earnings today/week/month/total (IST) + per-trip list, security: [{ captainBearer: [] }], parameters: [{ $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Before' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/captain/ratings:
+    get: { tags: [Captain], summary: Ratings received, security: [{ captainBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+
+  # ---------------- Admin ----------------
+  /api/admin/admins:
+    post:
+      tags: [Admin]
+      summary: Create another admin (audited). There is no public admin signup.
+      security: [{ adminBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email, name], properties: { email: { type: string, format: email }, name: { type: string } } } } } }
+      responses: { '201': { $ref: '#/components/responses/Created' }, '409': { $ref: '#/components/responses/Conflict' } }
+  /api/admin/dashboard:
+    get: { tags: [Admin], summary: Rides, active rides, online captains, revenue (net of refunds), new users, security: [{ adminBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/captains:
+    get: { tags: [Admin], summary: List captains by approval status, security: [{ adminBearer: [] }], parameters: [{ name: status, in: query, schema: { type: string, enum: [PENDING, APPROVED, REJECTED, SUSPENDED] } }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Limit' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/captains/{id}:
+    get: { tags: [Admin], summary: Captain detail with signed document links, security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/captains/{id}/approve:
+    post: { tags: [Admin], summary: Approve (requires vehicle + all documents), security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' }, '409': { $ref: '#/components/responses/Conflict' } } }
+  /api/admin/captains/{id}/reject:
+    post: { tags: [Admin], summary: Reject with reason, security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string } } } } } }, responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/captains/{id}/suspend:
+    post: { tags: [Admin], summary: Suspend with reason (forces offline), security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string } } } } } }, responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/captains/{id}/reinstate:
+    post: { tags: [Admin], summary: Reinstate a suspended captain, security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/documents/{id}/review:
+    post: { tags: [Admin], summary: Approve/reject a single document (note required to reject), security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [status], properties: { status: { type: string, enum: [APPROVED, REJECTED] }, note: { type: string } } } } } }, responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/users:
+    get: { tags: [Admin], summary: Search users, security: [{ adminBearer: [] }], parameters: [{ name: role, in: query, schema: { type: string } }, { name: status, in: query, schema: { type: string } }, { name: q, in: query, schema: { type: string } }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Limit' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/users/{id}/block:
+    post: { tags: [Admin], summary: Block (revokes all sessions; captains forced offline; admins cannot be blocked), security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string } } } } } }, responses: { '200': { $ref: '#/components/responses/Ok' }, '403': { $ref: '#/components/responses/Forbidden' }, '409': { $ref: '#/components/responses/Conflict' } } }
+  /api/admin/users/{id}/unblock:
+    post: { tags: [Admin], summary: Unblock, security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/rides:
+    get: { tags: [Admin], summary: List rides, security: [{ adminBearer: [] }], parameters: [{ name: status, in: query, schema: { $ref: '#/components/schemas/RideStatus' } }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Limit' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/rides/{id}:
+    get: { tags: [Admin], summary: Ride detail incl. payments, offers and GPS point count, security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/rides/{id}/cancel:
+    post: { tags: [Admin], summary: Admin cancel (the only way to cancel a STARTED trip), security: [{ adminBearer: [] }], parameters: [{ $ref: '#/components/parameters/Id' }], requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string } } } } } }, responses: { '200': { $ref: '#/components/responses/Ok' }, '409': { $ref: '#/components/responses/Conflict' } } }
+  /api/admin/payments:
+    get: { tags: [Admin], summary: List payments, security: [{ adminBearer: [] }], parameters: [{ name: status, in: query, schema: { type: string } }, { name: purpose, in: query, schema: { type: string, enum: [RIDE, WALLET_TOPUP, CANCELLATION_FEE] } }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Limit' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/payments/{id}/refund:
+    post:
+      tags: [Admin]
+      summary: Refund to wallet or original UPI source (idempotent, capped at remaining amount)
+      security: [{ adminBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [amountPaise, destination, reason], properties: { amountPaise: { type: integer, minimum: 100 }, destination: { type: string, enum: [WALLET, SOURCE] }, reason: { type: string } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '409': { $ref: '#/components/responses/Conflict' }, '422': { description: Exceeds remaining / invalid destination } }
+  /api/admin/disputes:
+    get: { tags: [Admin], summary: List disputes, security: [{ adminBearer: [] }], parameters: [{ name: status, in: query, schema: { type: string, enum: [OPEN, IN_REVIEW, RESOLVED, REJECTED] } }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Limit' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /api/admin/disputes/{id}/resolve:
+    post:
+      tags: [Admin]
+      summary: Resolve or reject; optional refund (requires Idempotency-Key when refunding)
+      security: [{ adminBearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }, { name: Idempotency-Key, in: header, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [status, resolution], properties: { status: { type: string, enum: [RESOLVED, REJECTED] }, resolution: { type: string }, refund: { type: object, properties: { paymentId: { type: string, format: uuid }, amountPaise: { type: integer }, destination: { type: string, enum: [WALLET, SOURCE] } } } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '409': { $ref: '#/components/responses/Conflict' } }
+  /api/admin/fare-config:
+    get: { tags: [Admin], summary: Active fare version + history, security: [{ adminBearer: [] }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+    post:
+      tags: [Admin]
+      summary: Publish a new fare version (strict schema — no surge/peak fields exist)
+      security: [{ adminBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/FareConfigInput' } } } }
+      responses: { '201': { $ref: '#/components/responses/Created' }, '400': { $ref: '#/components/responses/BadRequest' } }
+  /api/admin/audit-logs:
+    get: { tags: [Admin], summary: Append-only audit trail, security: [{ adminBearer: [] }], parameters: [{ name: action, in: query, schema: { type: string } }, { name: targetType, in: query, schema: { type: string } }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Limit' }], responses: { '200': { $ref: '#/components/responses/Ok' } } }
+
+  # ---------------- Shared / provider ----------------
+  /api/files/{id}:
+    get:
+      tags: [Public]
+      summary: Signed, 5-minute, viewer-bound document link (owner captain or admin only)
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { name: v, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: exp, in: query, required: true, schema: { type: string } }
+        - { name: sig, in: query, required: true, schema: { type: string } }
+      responses: { '200': { description: File stream (nosniff, sandbox CSP, no-store) }, '403': { description: Invalid/expired link }, '404': { $ref: '#/components/responses/NotFound' } }
+  /api/payments/razorpay/webhook:
+    post:
+      tags: [Public]
+      summary: Razorpay webhook (HMAC over raw body; event-id replay protection)
+      parameters: [{ name: X-Razorpay-Signature, in: header, required: true, schema: { type: string } }, { name: X-Razorpay-Event-Id, in: header, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses: { '200': { description: Processed / duplicate / ignored }, '400': { description: Invalid signature } }

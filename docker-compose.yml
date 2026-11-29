@@ -1,0 +1,64 @@
+# Local / staging stack: MySQL + API + web (nginx). Only nginx is published, on 127.0.0.1.
+# Production: put a TLS-terminating load balancer in front of `web`, use managed MySQL with TLS
+# (DB_SSL=true) and an S3-compatible bucket for documents.
+#
+#   cp .env.example backend/.env   # fill secrets; set CORS_ORIGINS=http://localhost:8080 for this stack
+#   export DB_PASSWORD=... MYSQL_ROOT_PASSWORD=... VITE_GOOGLE_CLIENT_ID=...
+#   docker compose up -d --build
+#   docker compose run --rm backend node node_modules/knex/bin/cli.js --knexfile knexfile.js seed:run
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:-etaxi}
+      MYSQL_USER: ${DB_USER:-etaxi}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+    command: ["--log-bin-trust-function-creators=1"] # lets the app user create the audit-log triggers
+    volumes: [mysql_data:/var/lib/mysql]
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DB_HOST: mysql
+      DB_NAME: ${DB_NAME:-etaxi}
+      DB_USER: ${DB_USER:-etaxi}
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    depends_on:
+      mysql: { condition: service_healthy }
+    volumes: [uploads:/app/storage/private] # private documents: never served by nginx
+    networks: [internal]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./web
+      args:
+        VITE_GOOGLE_CLIENT_ID: ${VITE_GOOGLE_CLIENT_ID:?set VITE_GOOGLE_CLIENT_ID}
+        VITE_TILE_URL: ${VITE_TILE_URL:-https://tile.openstreetmap.org/{z}/{x}/{y}.png}
+    depends_on: [backend]
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [internal]
+    read_only: true
+    tmpfs: [/tmp, /var/cache/nginx]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+networks:
+  internal:
+
+volumes:
+  mysql_data:
+  uploads:

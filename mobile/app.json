@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "E-Taxi",
+    "slug": "etaxi",
+    "scheme": "etaxi",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "bundleIdentifier": "in.etaxi.app",
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "E-Taxi uses your location to set your pickup point and, for captains, to share your position with passengers while you are online."
+      }
+    },
+    "android": {
+      "package": "in.etaxi.app",
+      "permissions": ["ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION"],
+      "blockedPermissions": ["android.permission.ACCESS_BACKGROUND_LOCATION"],
+      "allowBackup": false
+    },
+    "plugins": [
+      "expo-secure-store",
+      ["expo-location", { "locationWhenInUsePermission": "E-Taxi uses your location for pickup and, for captains, live tracking while online." }]
+    ],
+    "extra": {}
+  }
+}

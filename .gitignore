@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+backend/storage/private/*
+!backend/storage/private/.gitkeep
+coverage/
+dist/
+build/
+.expo/
+npm-debug.log*
+.DS_Store

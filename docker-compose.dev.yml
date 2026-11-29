@@ -1,0 +1,5 @@
+# Dev override: publish MySQL on localhost so `npm run dev` in backend/ can reach it.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d mysql
+services:
+  mysql:
+    ports: ["127.0.0.1:3306:3306"]

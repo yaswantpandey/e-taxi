@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  push: { branches: [main] }
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    services:
+      mysql:
+        image: mysql:8.4
+        env: { MYSQL_DATABASE: etaxi, MYSQL_USER: etaxi, MYSQL_PASSWORD: etaxi, MYSQL_ROOT_PASSWORD: root }
+        options: --health-cmd="mysqladmin ping -h localhost" --health-interval=5s --health-retries=20
+        ports: ["3306:3306"]
+    env:
+      DB_HOST: 127.0.0.1
+      DB_USER: root
+      DB_PASSWORD: root
+      DB_NAME: etaxi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: backend/package-lock.json }
+      - run: npm ci
+      - name: Dependency audit (fail on high/critical)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Unit + API tests
+        run: npm test
+      # Applies every migration (and rolls them back) against real MySQL 8 to catch DDL / constraint issues.
+      - name: Migrations up/down on MySQL
+        run: |
+          node node_modules/knex/bin/cli.js --knexfile knexfile.js migrate:latest
+          node node_modules/knex/bin/cli.js --knexfile knexfile.js seed:run
+          node node_modules/knex/bin/cli.js --knexfile knexfile.js migrate:rollback --all
+        env: { SEED_ADMIN_EMAIL: admin@example.com }
+
+  web:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: web } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run build
+        env: { VITE_GOOGLE_CLIENT_ID: ci-placeholder }
+
+  secrets-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: gitleaks/gitleaks-action@v2
+        env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
